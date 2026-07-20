@@ -43,5 +43,25 @@ No arquivo `.env` ou nas variáveis da Vercel do repositório `qh-interno`, adic
 
 ```env
 WHATSAPP_SERVICE_URL="https://qualitas-whatsapp.onrender.com"
+WHATSAPP_WEBHOOK_SECRET="uma-senha-longa-e-aleatoria"
 ```
 *(Para testes locais no computador, pode deixar: `WHATSAPP_SERVICE_URL="http://localhost:3002"`)*
+
+---
+
+## 📥 Variáveis de Ambiente no Render (deste serviço)
+
+Para que o sistema receba as respostas dos candidatos (inclusive o "OK" de confirmação)
+e monte o histórico da conversa, configure no Render em **Environment**:
+
+```env
+WEBHOOK_URL="https://SEU-SISTEMA/api/whatsapp/webhook"
+WEBHOOK_SECRET="uma-senha-longa-e-aleatoria"
+```
+
+> O `WEBHOOK_SECRET` precisa ser **exatamente igual** ao `WHATSAPP_WEBHOOK_SECRET`
+> configurado no `qh-interno`. É ele que autentica o serviço na hora de gravar
+> mensagens no banco — sem ele, qualquer um conseguiria injetar conversas falsas.
+
+Sem `WEBHOOK_URL` configurado o serviço continua enviando mensagens normalmente,
+apenas não reporta as respostas de volta.
