@@ -21,6 +21,26 @@ app.use(cors());
 app.use(express.json());
 
 const PORT = process.env.PORT || 3002;
+
+// Até quantos minutos atrás uma resposta recebida com o serviço fora do ar
+// ainda é repassada ao sistema quando ele volta (padrão: 6 horas).
+const JANELA_ATRASADAS_MIN = Number(process.env.JANELA_ATRASADAS_MIN) || 360;
+
+// ---------------------------------------------------------------- diagnóstico
+// Registro do que o serviço recebe e repassa, para investigar mensagem que
+// "não chegou". Fica em memória (últimos 500) e em logs/eventos.log; os avisos
+// e erros internos do Baileys (ex.: falha ao descriptografar) vão para
+// logs/baileys.log. Consulta em GET /debug, só pelo próprio computador.
+const PASTA_LOGS = pathModule.join(pathModule.dirname(fileURLToPath(import.meta.url)), 'logs');
+try { fs.mkdirSync(PASTA_LOGS, { recursive: true }); } catch (e) {}
+const ULTIMOS_EVENTOS = [];
+
+function registrar(tipo, dados = {}) {
+    const linha = { t: new Date().toISOString(), tipo, ...dados };
+    ULTIMOS_EVENTOS.push(linha);
+    if (ULTIMOS_EVENTOS.length > 500) ULTIMOS_EVENTOS.shift();
+    fs.appendFile(pathModule.join(PASTA_LOGS, 'eventos.log'), JSON.stringify(linha) + '\n', () => {});
+}
 const AUTH_FOLDER = pathModule.join(__dirname, 'auth_session');
 
 // URL do sistema Qualitas que recebe as mensagens (ex: https://sistema/api/whatsapp/webhook)
@@ -126,8 +146,10 @@ async function notificarSistema(payload, tentativa = 1) {
         }
 
         console.log(`✅ Webhook OK (${res.status}) texto="${payload.texto}"`);
+        registrar('webhook', { telefone: payload.telefone, fromMe: payload.fromMe, status: res.status, texto: String(payload.texto).slice(0, 80) });
     } catch (err) {
         console.error(`⚠️ Falha ao notificar o sistema (tentativa ${tentativa}):`, err.message);
+        registrar('webhook_erro', { telefone: payload.telefone, tentativa, erro: err.message });
 
         if (tentativa < 3) {
             setTimeout(() => notificarSistema(payload, tentativa + 1), tentativa * 2000);
@@ -161,7 +183,8 @@ async function startWhatsApp() {
     const config = {
         auth: state,
         browser: Browsers.ubuntu('Chrome'),
-        logger: pino({ level: 'silent' })
+        // Avisos/erros do Baileys em arquivo (não poluem a janela).
+        logger: pino({ level: 'warn' }, pino.destination(pathModule.join(PASTA_LOGS, 'baileys.log')))
     };
 
     if (version) config.version = version;
@@ -178,6 +201,18 @@ async function startWhatsApp() {
 
         for (const msg of messages) {
             const jid = msg.key?.remoteJid || '';
+
+            registrar('upsert', {
+                type,
+                jid,
+                alt: msg.key?.remoteJidAlt || msg.key?.senderPn || null,
+                fromMe: !!msg.key?.fromMe,
+                id: msg.key?.id,
+                ts: Number(msg.messageTimestamp) || null,
+                temConteudo: !!msg.message,
+                stub: msg.messageStubType ?? null,
+                stubParams: msg.messageStubParameters || null
+            });
 
             // DIAGNÓSTICO: mostra a key inteira antes de qualquer filtro, para
             // enxergar o formato do JID recebido (ex.: @lid no WhatsApp novo) e
@@ -205,10 +240,15 @@ async function startWhatsApp() {
             const ts = Number(msg.messageTimestamp) || Math.floor(Date.now() / 1000);
 
             // 'notify' = mensagem nova ao vivo. 'append' = sincronização (histórico
-            // ou mensagens que chegaram durante a reconexão que segue o erro 515).
-            // O 'append' só é aceito se for recente, para pegar um "ok" atrasado
-            // sem reprocessar o histórico inteiro a cada reconexão.
-            const recente = ts > Math.floor(Date.now() / 1000) - 600;
+            // ou mensagens que chegaram enquanto o serviço estava fora do ar).
+            // O 'append' só é aceito se for recente, para não reprocessar o
+            // histórico inteiro a cada reconexão:
+            // - recebidas (candidato respondendo): até JANELA_ATRASADAS_MIN
+            //   (padrão 6 horas), para não perder respostas que chegaram com o
+            //   serviço parado;
+            // - enviadas por nós: só 10 minutos, já estão registradas no sistema.
+            const janelaSeg = msg.key?.fromMe ? 600 : JANELA_ATRASADAS_MIN * 60;
+            const recente = ts > Math.floor(Date.now() / 1000) - janelaSeg;
 
             if (type !== 'notify' && !recente) {
                 console.log(`   ⏭️ ignorada (type=${type}, antiga) de=${jid.split('@')[0]}`);
@@ -238,6 +278,9 @@ async function startWhatsApp() {
 
     sock.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect, qr } = update;
+        if (connection) {
+            registrar('conexao', { connection, codigo: lastDisconnect?.error?.output?.statusCode ?? null });
+        }
 
         if (qr) {
             connectionState = 'QRCODE';
@@ -293,6 +336,26 @@ app.get('/', (req, res) => {
 });
 
 // 2. Rota de Status da Conexão e QR Code
+// Diagnóstico: últimos eventos e erros do Baileys. Só responde para quem
+// chama do próprio computador (não expõe nada quando roda no Render).
+app.get('/debug', (req, res) => {
+    const ip = String(req.socket?.remoteAddress || '');
+    const local = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+    if (!local || req.headers['x-forwarded-for']) {
+        return res.status(403).json({ error: 'Só disponível localmente' });
+    }
+    let baileys = '';
+    try {
+        const conteudo = fs.readFileSync(pathModule.join(PASTA_LOGS, 'baileys.log'), 'utf8');
+        baileys = conteudo.split('\n').slice(-80).join('\n');
+    } catch (e) {}
+    const tel = String(req.query.tel || '').replace(/\D/g, '');
+    const eventos = tel
+        ? ULTIMOS_EVENTOS.filter(e => JSON.stringify(e).includes(tel))
+        : ULTIMOS_EVENTOS.filter(e => e.tipo !== 'upsert' || e.type === 'notify' || !e.fromMe).slice(-150);
+    res.status(200).json({ state: connectionState, eventos, baileys });
+});
+
 app.get('/status', (req, res) => {
     res.status(200).json({
         state: connectionState,
